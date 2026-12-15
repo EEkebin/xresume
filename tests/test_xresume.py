@@ -333,6 +333,74 @@ check("backups in the same second are all kept, older names pruned first",
       len(kept) == 5 and sum("T" in b for b in kept) == 4
       and sorted(open(os.path.join(bdir, b)).read() for b in kept if "T" in b) == ["version %d\n" % n for n in range(4)], kept)
 
+# Hermes: one database per profile, read only; conversations go in through Hermes's own Python
+Hm = A["hermes"]
+Hm.root = xr.Path(work) / "hermes"
+check("hermes not installed lists nothing", Hm.sessions() == [])
+prof_db = Hm.root / "profiles" / "work" / "state.db"
+prof_db.parent.mkdir(parents=True)
+
+
+def hm_store(db, row, messages, **more):
+    c = sqlite3.connect(str(db))
+    c.execute("create table if not exists sessions (id text primary key, source text, created_source text, cwd text, title text unique, model_config text, "
+              "parent_session_id text, started_at real, end_reason text, message_count integer, archived integer default 0, hidden integer default 0)")
+    c.execute("create table if not exists messages (id integer primary key, session_id text, role text, content text, tool_call_id text, "
+              "tool_calls text, timestamp real, active integer default 1, display_kind text)")
+    row = dict({"source": "cli", "started_at": 1.0, "message_count": len(messages)}, **dict(row, **more))
+    c.execute("insert into sessions (%s) values (%s)" % (",".join(row), ",".join("?" * len(row))), list(row.values()))
+    for m in messages:
+        m = dict({"session_id": row["id"]}, **m)
+        c.execute("insert into messages (%s) values (%s)" % (",".join(m), ",".join("?" * len(m))), list(m.values()))
+    c.commit()
+    c.close()
+
+
+hi = [{"role": "user", "content": "hi there", "timestamp": 1797064828.5}]
+fn = [{"id": "h1", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "ls"}'}}]
+hm_store(Hm.root / "state.db", {"id": "plain", "cwd": work, "title": "Plain"}, hi)
+hm_store(Hm.root / "state.db", {"id": "cronjob", "cwd": work, "title": "Cron"}, hi, source="cron")
+hm_store(Hm.root / "state.db", {"id": "helper", "cwd": work, "title": "Helper"}, hi, model_config='{"_delegate_from": "plain"}')
+hm_store(Hm.root / "state.db", {"id": "gone", "cwd": work, "title": "Archived"}, hi, archived=1)
+hm_store(Hm.root / "state.db", {"id": "early", "cwd": work, "title": "Long"}, hi, end_reason="compression")
+hm_store(Hm.root / "state.db", {"id": "late", "cwd": work, "title": "Long #2"}, hi, parent_session_id="early")
+hm_store(prof_db, {"id": "prof", "title": None}, [
+    {"role": "user", "content": "\0json:" + json.dumps([{"type": "text", "text": "list the files"}]), "timestamp": 1797064900.25},
+    {"role": "user", "content": "rewound", "timestamp": 1797064901, "active": 0},
+    {"role": "user", "content": "scaffolding", "timestamp": 1797064901, "display_kind": "hidden"},
+    {"role": "assistant", "content": "Looking.", "tool_calls": json.dumps(fn), "timestamp": 1797064902},
+    {"role": "tool", "content": "a.txt", "tool_call_id": "h1", "timestamp": 1797064903}])
+hs = {s.id: s for s in Hm.sessions()}
+check("hermes lists people's conversations from every profile", sorted(hs) == ["late", "plain", "prof"], sorted(hs))
+check("hermes untitled session is named by its first message", hs["prof"].title == "list the files" and hs["prof"].mtime == 1797064903)
+hev = xr.join_calls(Hm.read(hs["prof"].path, sid="prof"), 6000)
+check("hermes read", [(e["k"], e.get("text")) for e in hev[:2]] == [("user", "list the files"), ("assistant", "Looking.")]
+      and hev[2]["input"] == {"command": "ls"} and hev[2]["output"] == "a.txt" and len(hev) == 3 and hev[0]["ts"].endswith(".250Z"), hev)
+check("hermes resume names the profile", Hm.resume_cmd("prof", ["--yolo"]) == ["hermes", "-p", "work", "--yolo", "--resume", "prof"]
+      and Hm.resume_cmd("plain")[:3] == ["hermes", "-p", "default"])
+check("hermes new sessions go to the profile used last", Hm._target() == prof_db)
+
+
+def hm_command(code):                                    # stands in for Hermes's own Python
+    return [sys.executable, "-c", "import json, sys; r = json.load(open(sys.argv[1], encoding='utf-8')); "
+            "json.dump(r, open(%r, 'w')); print('xresume-imported ' + r['id'])" % os.path.join(work, "sent.json")]
+
+
+Hm._command = hm_command
+hm_store(prof_db, {"id": "taken", "cwd": work, "title": "Moved"}, hi)
+hsid, hdb = Hm.write([dict(e) for e in hev] + [{"k": "user", "text": "cut \ud83d", "ts": ""}], work, "Moved", "Claude Code")
+sent = json.load(open(os.path.join(work, "sent.json")))
+check("hermes import: unique title, calls paired with results", sent["id"] == hsid and sent["title"] == "Moved (2)" and hdb == prof_db
+      and [m["role"] for m in sent["messages"]] == ["user", "user", "assistant", "tool", "user"]
+      and sent["messages"][2]["tool_calls"][0]["id"] == sent["messages"][3]["tool_call_id"] == "h1", [m["role"] for m in sent["messages"]])
+try:
+    Hm.write([{"k": "user", "text": "x" * Hm.MAX_BYTES, "ts": ""}], work, "Big", "Claude Code")
+    check("hermes refuses a conversation over its limit", False)
+except RuntimeError as e:
+    check("hermes refuses a conversation over its limit", "too long" in str(e))
+del Hm._command
+Hm.root = xr.Path(work) / "no-hermes"
+
 # BLAKE3 (Grok names long folders with it), checked against the official test vectors: input
 # bytes 0, 1, 2 ... 250, 0, 1 ... of the given lengths, which cover one and several 1 KB chunks
 b3_input = lambda n: bytes(i % 251 for i in range(n))

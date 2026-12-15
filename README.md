@@ -3,8 +3,8 @@
 > Resume any coding-agent conversation in the CLI it came from, or carry it into another one.
 
 xresume puts every conversation you have had in **Claude Code**, **Codex CLI**,
-**Antigravity CLI (agy)**, **OpenCode** and **Grok CLI** into one searchable list. Press Enter to resume one
-where it lives, or press Right and pick another CLI to continue it there with its history intact:
+**Antigravity CLI (agy)**, **OpenCode**, **Grok CLI** and **Hermes Agent** into one searchable list. Press Enter
+to resume one where it lives, or press Right and pick another CLI to continue it there with its history intact:
 messages, tool calls and tool results.
 
 [Project website](https://eekebin.github.io/xresume/) | [Report an issue](https://github.com/EEkebin/xresume/issues)
@@ -109,6 +109,7 @@ Tab launches with these flags, shown in the footer before you press Enter:
 | Antigravity CLI | `--dangerously-skip-permissions` |
 | OpenCode | `--auto` |
 | Grok CLI | `--always-approve` |
+| Hermes Agent | `--yolo` |
 
 Only CLIs found on your PATH are offered in the menu.
 
@@ -119,7 +120,8 @@ Only CLIs found on your PATH are offered in the menu.
 - **Enter** runs the CLI's own resume in the conversation's folder.
 - **Right** reads the conversation, writes it as a real session in the other CLI's own format and opens it there. The model gets the earlier messages, tool calls and results as its own history, and the original is left as it was.
 - **Moving it again** only adds the new turns to the copy that CLI already has, after backing it up. Linked copies show as one row.
-- **OpenCode is the exception:** xresume hands the conversation to `opencode session import` instead of writing to OpenCode's database.
+- **OpenCode and Hermes are the exceptions:** xresume never writes to their databases. It hands the conversation to `opencode session import`, or to Hermes's own gateway.
+- **Hermes profiles** are all listed. A conversation moved into Hermes goes to the profile you used last.
 
 ---
 
@@ -127,7 +129,8 @@ Only CLIs found on your PATH are offered in the menu.
 
 - **Antigravity's format is undocumented.** Support follows what agy 1.5 writes, so an agy update can break it.
 - **Grok support follows Grok CLI 1.0.** Grok documents where it keeps sessions but not every field in them, so a Grok update can break it.
-- **OpenCode cannot add turns to an existing session.** Moving a conversation back into OpenCode after it has grown creates a new OpenCode session; the earlier one stays in OpenCode's history but is no longer listed by xresume.
+- **Hermes support follows Hermes Agent 1.0.** It uses the same internal import call as Hermes's own commands, so a Hermes update can break it. Hermes takes at most 10,000 messages or 5 MB per conversation.
+- **OpenCode and Hermes cannot add turns to an existing session.** Moving a conversation back into one of them after it has grown creates a new session there; the earlier one stays in that CLI's history but is no longer listed by xresume.
 - **Hidden reasoning is not carried over.**
 - **Codex shows imported messages but not imported tool calls.** The model still has the tool calls and their results; they are just not redrawn on Codex's screen.
 - **Long tool outputs are trimmed** to 6,000 characters each when a conversation is moved.

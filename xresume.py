@@ -2,7 +2,7 @@
 """xresume - resume a coding-agent conversation, in the CLI it came from or in another one.
 
 Run `xresume` with no arguments. It opens a full-screen list of your Claude Code, Codex,
-Antigravity (agy), OpenCode and Grok conversations, newest first.
+Antigravity (agy), OpenCode, Grok and Hermes Agent conversations, newest first.
 
   Up/Down, PgUp/PgDn, Home/End   move
   /                              search (tool, title, folder, id); Esc cancels the search
@@ -14,7 +14,7 @@ Antigravity (agy), OpenCode and Grok conversations, newest first.
   Tab                            turn skip-permissions on or off for the launch. The footer shows the
                                  exact flags: Claude Code and agy get --dangerously-skip-permissions,
                                  Codex gets --yolo --no-daemon, OpenCode gets --auto, Grok gets
-                                 --always-approve. Off every time xresume starts.
+                                 --always-approve, Hermes gets --yolo. Off every time xresume starts.
   Ctrl+C twice, or Esc           exit
   Mouse                          hover marks a row, click selects, double-click opens, wheel scrolls.
                                  Hold Shift while dragging to select text the normal way.
@@ -28,8 +28,8 @@ history is the conversation itself, not a pasted summary. A conversation keeps o
 CLI: move it back later and only the new turns are added to the session it already has there,
 and the list shows each conversation once, as its most recent copy. Before adding to an
 existing session, xresume saves a copy of it in ~/.xresume/backups (the last five per session).
-OpenCode is the exception: it cannot take new turns into an existing session, so a
-conversation moved back to it becomes a new OpenCode session and the earlier one is left alone.
+OpenCode and Hermes are the exceptions: they cannot take new turns into an existing session, so a
+conversation moved back to one becomes a new session there and the earlier one is left alone.
 Conversations with no title are not listed.
 
 Standard library only; Python 3.8+.
@@ -1443,7 +1443,212 @@ class Grok(Adapter):
         return [self.exe] + list(flags) + ["--resume", sid]
 
 
-ADAPTERS = {a.name: a for a in (Claude(), Codex(), Agy(), OpenCode(), Grok())}
+# Runs inside Hermes's own Python, with the session to add in the file named by its one argument.
+# The gateway is the only program allowed to write Hermes's database, so the session goes through
+# it; `hermes sessions import` uses the same call but keeps only the text of a conversation.
+HERMES_IMPORT = """
+import json, sys, uuid
+from hermes_cli.gateway_session_store import session_store
+with open(sys.argv[1], encoding="utf-8") as f:
+    row = json.load(f)
+session_store().call("session.mutate", session_id=row["id"], request_id=uuid.uuid4().hex, expected_revision=0,
+                     operation="import", payload={"sessions": [row]})
+print("xresume-imported " + row["id"])
+"""
+
+
+class Hermes(Adapter):
+    """Hermes Agent. Each profile keeps its conversations in a SQLite database: state.db in the
+    Hermes folder for the default profile, profiles/<name>/state.db for the others. xresume only
+    reads those databases; conversations go in through Hermes's gateway."""
+    name = "hermes"
+    label = "Hermes Agent"
+    exe = "hermes"
+    free_flags = ["--yolo"]
+    # Hermes can import a session but has no way to add turns to one; a conversation moved back
+    # here becomes a new session.
+    can_append = False
+    # Sessions nobody typed into; Hermes leaves them out of its own list too.
+    AUTOMATED = ("cron", "webhook", "push", "kanban", "tool", "oneshot", "subagent", "batch", "curator")
+    MAX_MESSAGES, MAX_BYTES = 10000, 5 * 1024 * 1024     # the most Hermes takes in one session
+
+    def __init__(self):
+        home = (os.environ.get("HERMES_HOME") or "").strip()
+        if home:
+            self.root = Path(os.path.expanduser(os.path.expandvars(home)))
+            if self.root.parent.name == "profiles":      # it can name one profile's folder
+                self.root = self.root.parent.parent
+        elif os.name == "nt":
+            self.root = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local") / "hermes"
+        else:
+            self.root = HOME / ".hermes"
+
+    def _dbs(self):
+        """The database of every profile that has one."""
+        return [p for p in [self.root / "state.db"] + sorted(self.root.glob("profiles/*/state.db")) if p.is_file()]
+
+    def _profile(self, db):
+        home = Path(db).parent
+        return home.name if home.parent.name == "profiles" else "default"
+
+    @staticmethod
+    def _query(db, sql, args=()):
+        import sqlite3
+        con = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+
+    def exists(self, path, sid):
+        try:
+            return bool(self._query(path, "select 1 from sessions where id = ?", (sid,)))
+        except Exception:
+            return False
+
+    def sessions(self):
+        out = []
+        for db in self._dbs():
+            try:
+                out += self._sessions(db)
+            except Exception:
+                continue                                 # one profile's broken database must not hide the others
+        return out
+
+    def _sessions(self, db):
+        marks = ",".join("?" * len(self.AUTOMATED))
+        # When Hermes compresses a long conversation it carries on in a child session; only the
+        # newest of those is listed.
+        rows = self._query(
+            db, "select s.id, s.cwd, s.title, s.created_source, s.model_config, "
+            "coalesce((select max(m.timestamp) from messages m where m.session_id = s.id and m.active = 1), s.started_at) "
+            "from sessions s where s.archived = 0 and s.hidden = 0 and s.message_count > 0 "
+            "and s.source not in (%s) and coalesce(s.created_source, '') not in (%s) "
+            "and not (coalesce(s.end_reason, '') = 'compression' and exists "
+            "(select 1 from sessions c where c.parent_session_id = s.id))" % (marks, marks), self.AUTOMATED * 2)
+        out = []
+        for sid, cwd, title, _, config, updated in rows:
+            if get(loads(config or ""), "_delegate_from"):
+                continue                                 # a helper another conversation started
+            if not typed(title or ""):
+                asked = self._query(db, "select content from messages where session_id = ? and role = 'user' and active = 1 "
+                                        "and coalesce(display_kind, '') != 'hidden' order by id limit 5", (sid,))
+                title = next((t for t in (self._text(c[0]) for c in asked) if typed(t)), "")
+            out.append(Session(self.name, sid, db, cwd or str(HOME), one_line(title, 70), updated or 0))
+        return out
+
+    @staticmethod
+    def _text(content):
+        """A message's text. Hermes stores content made of parts as JSON behind a marker."""
+        content = "" if content is None else str(content)
+        return flatten(loads(content[6:])) if content.startswith("\0json:") else content
+
+    def read(self, path, tail=0, sid=None):
+        """The conversation as events. With `tail`, only its last 80 messages."""
+        rows = self._query(path, "select role, content, tool_call_id, tool_calls, timestamp from (select * from messages "
+                                 "where session_id = ? and active = 1 and coalesce(display_kind, '') != 'hidden' "
+                                 "order by id desc limit ?) order by id", (sid, 80 if tail else -1))
+        ev = []
+        for role, content, call_id, calls, when in rows:
+            text = self._text(content)
+            ts = datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:23] + "Z" if when else ""
+            if role == "tool":
+                ev.append({"k": "result", "id": str(call_id or ""), "text": text, "ts": ts})
+            elif role in ("user", "assistant"):
+                if text.strip():
+                    ev.append({"k": role, "text": text, "ts": ts})
+                for c in (loads(calls or "") or []) if role == "assistant" else []:
+                    fn = get(c, "function")
+                    raw = get(fn, "arguments")
+                    args = raw if isinstance(raw, dict) else loads(str(raw or ""))
+                    ev.append({"k": "call", "id": str(get(c, "id") or get(c, "call_id") or ""), "name": str(get(fn, "name") or ""),
+                               "input": args if isinstance(args, dict) else {"input": str(raw or "")}, "ts": ts})
+        return ev
+
+    def _target(self):
+        """The database of the profile to add a conversation to: the one used last, or, when there
+        are no conversations yet, the one a plain `hermes` starts in."""
+        used = sorted(self.sessions(), key=lambda s: s.mtime)
+        if used:
+            return used[-1].path
+        try:
+            name = (self.root / "active_profile").read_text(encoding="utf-8-sig").strip()
+        except (OSError, ValueError):
+            name = ""
+        home = self.root / "profiles" / name
+        return (home if name and name != "default" and home.is_dir() else self.root) / "state.db"
+
+    @staticmethod
+    def _messages(ev):
+        """Turn events into Hermes's messages."""
+        out = []
+        for e in ev:
+            at = to_dt(e.get("ts") or iso_now()).timestamp()
+            if e["k"] != "call":
+                out.append({"role": e["k"], "content": e["text"], "timestamp": at})
+                continue
+            inp = e["input"] if isinstance(e["input"], dict) else {"input": e["input"]}
+            cid, name = re.sub(r"[^a-zA-Z0-9_-]", "_", e["id"]), safe_name(e["name"])
+            if not out or out[-1]["role"] != "assistant":
+                out.append({"role": "assistant", "content": "", "timestamp": at})
+            out[-1]["finish_reason"] = "tool_calls"
+            out[-1]["tool_calls"] = [{"id": cid, "call_id": cid, "type": "function",
+                                      "function": {"name": name, "arguments": dumps(inp)}}]
+            out.append({"role": "tool", "content": e["output"], "tool_call_id": cid, "tool_name": name, "timestamp": at})
+        return out
+
+    def _command(self, code):
+        """A command that runs Python code inside Hermes's own installation."""
+        exe = shutil.which(self.exe)
+        if not exe:
+            raise RuntimeError("'%s' is not on PATH." % self.exe)
+        r = subprocess.run([exe, "--print-runtime-command"], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60, stdin=subprocess.DEVNULL, env=child_env())
+        cmd = loads(((r.stdout or "").strip().splitlines() or [""])[-1])
+        # [python, "-I", "-c", "<set-up>; runpy.run_module('hermes_cli.main', ...)"]: keep the
+        # set-up and run the code in place of Hermes's own command line.
+        if not (isinstance(cmd, list) and len(cmd) > 2 and cmd[-2] == "-c" and "runpy.run_module(" in str(cmd[-1])):
+            raise RuntimeError("This version of Hermes cannot take in conversations; xresume needs Hermes 1.0 or newer.")
+        return cmd[:-1] + [cmd[-1].rpartition("runpy.run_module(")[0] + "exec(%s)" % ascii(code)]
+
+    def write(self, ev, cwd, title, src_label):
+        """Create a new session holding these events, through Hermes's gateway."""
+        import tempfile
+        db = self._target()
+        first = (ev[0].get("ts") if ev else "") or iso_now()
+        sid = "%s_%s" % (datetime.now().strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:12])
+        # No two Hermes sessions can have the same title.
+        name, n = title or "Imported conversation", 1
+        while db.is_file() and self._query(db, "select 1 from sessions where title = ?", (name,)):
+            n += 1
+            name = "%s (%d)" % (title or "Imported conversation", n)
+        row = {"id": sid, "source": "cli", "cwd": cwd, "title": name, "started_at": to_dt(first).timestamp(),
+               "messages": self._messages([{"k": "user", "text": note(src_label), "ts": first}] + ev)}
+        # A lone half of a surrogate pair (a cut emoji in a tool output) cannot be sent on.
+        text = dumps(row).encode("utf-8", "replace")
+        if len(row["messages"]) > self.MAX_MESSAGES or len(text) > self.MAX_BYTES:
+            raise RuntimeError("This conversation is too long for Hermes, which takes at most 10,000 messages or 5 MB.")
+        fd, tmp = tempfile.mkstemp(prefix="xresume-", suffix=".json")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(text)
+            r = subprocess.run(self._command(HERMES_IMPORT) + [tmp], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=180, cwd=cwd, stdin=subprocess.DEVNULL,
+                               env=dict(child_env(), HERMES_HOME=str(db.parent)))
+        finally:
+            os.remove(tmp)
+        if r.returncode != 0 or "xresume-imported " + sid not in (r.stdout or ""):
+            why = ((r.stderr or r.stdout or "").strip().splitlines() or ["no message"])[-1]
+            raise RuntimeError("Hermes did not accept the conversation: %s" % one_line(why, 120))
+        return sid, db
+
+    def resume_cmd(self, sid, flags=()):
+        # The profile is always named: a plain `hermes` uses whichever one is set as the default.
+        db = next((d for d in self._dbs() if self.exists(d, sid)), self.root / "state.db")
+        return [self.exe, "-p", self._profile(db)] + list(flags) + ["--resume", sid]
+
+
+ADAPTERS = {a.name: a for a in (Claude(), Codex(), Agy(), OpenCode(), Grok(), Hermes())}
 _installed = {}
 
 
@@ -1534,6 +1739,7 @@ BRAND = {
     "agy": ((66, 133, 244), 33),       # Google blue
     "opencode": ((250, 178, 131), 216),  # OpenCode's own accent, a light peach
     "grok": ((176, 176, 188), 250),    # xAI's monochrome, as a light grey that shows on dark and light
+    "hermes": ((230, 190, 30), 178),   # Hermes's gold, a little darker so it shows on light
 }
 COLOR = False
 TRUECOLOR = False
@@ -2312,7 +2518,7 @@ def main():
         init_terminal()
         sessions = all_sessions()
         if not sessions:
-            sys.exit("xresume: no Claude Code, Codex, agy, OpenCode or Grok conversations found.")
+            sys.exit("xresume: no Claude Code, Codex, agy, OpenCode, Grok or Hermes conversations found.")
         got = picker(sessions, ui)
         if not got:
             return 0
