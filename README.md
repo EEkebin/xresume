@@ -7,6 +7,9 @@ xresume puts every conversation you have had in **Claude Code**, **Codex CLI**,
 to resume one where it lives, or press Right and pick another CLI to continue it there with its history intact:
 messages, tool calls and tool results.
 
+You can also search the local chat lists from **ChatGPT** and the **Claude desktop app**.
+Enter reopens the original chat. To preview or import its text, add a data export.
+
 [Project website](https://eekebin.github.io/xresume/) | [Report an issue](https://github.com/EEkebin/xresume/issues)
 
 ---
@@ -17,6 +20,7 @@ messages, tool calls and tool results.
 - [Uninstall](#uninstall)
 - [Features](#features)
 - [Usage](#usage)
+- [ChatGPT and the Claude app](#chatgpt-and-the-claude-app)
 - [How it works](#how-it-works)
 - [Limits](#limits)
 - [License](#license)
@@ -60,7 +64,7 @@ Windows (PowerShell):
 irm https://eekebin.github.io/xresume/uninstall.ps1 | iex
 ```
 
-These remove xresume and `~/.xresume`, where it keeps its links and backups. Sessions xresume
+These remove xresume and `~/.xresume`, including links, backups and any exports you put there. Sessions xresume
 created stay in each CLI's own history.
 
 ---
@@ -90,7 +94,7 @@ to another is: quit, press Right, pick the CLI, press Enter.
 | --- | --- |
 | **Up / Down**, PgUp / PgDn, Home / End | Move |
 | **/** | Search by tool, title, folder or id; Esc cancels the search |
-| **Enter** | Resume the conversation in the CLI it came from |
+| **Enter** | Reopen the conversation in its CLI, app or browser |
 | **Right** | Open the conversation in another CLI: a menu lists them with the current one first; Up / Down choose, Enter opens, Esc closes the menu |
 | **Space** or **p** | Show or hide the preview panel (**Ctrl+P** while searching) |
 | **Tab** | Turn skip-permissions on or off for the launch |
@@ -115,9 +119,38 @@ Only CLIs found on your PATH are offered in the menu.
 
 ---
 
+## ChatGPT and the Claude app
+
+Search for `chatgpt` or `claudeai` to find desktop chats. Claude Code still appears as `claude`.
+On Windows, Enter uses the installed ChatGPT or Claude app when available. Otherwise it opens
+the original conversation URL in your browser. Sign in to the same account to see the chat.
+
+**Catalog only** means xresume has a title and ID. ChatGPT's desktop catalog lives in
+`~/.codex/sqlite/codex.db` (or under `CODEX_HOME`). Claude Desktop caches a recent chat list
+in IndexedDB. Both are read locally, can be incomplete and can change with app updates.
+xresume never signs in or fetches messages from either account.
+
+**Exported text** enables Space to preview and Right to import into an installed CLI.
+Copy the downloaded ZIP or the conversation JSON files into the matching folder and restart xresume.
+
+| Source | Folder |
+| --- | --- |
+| [ChatGPT data export](https://help.openai.com/en/articles/7260999-exporting-your-chatgpt-history-and-data) | `~/.xresume/exports/chatgpt/` |
+| [Claude data export](https://support.claude.com/en/articles/9450526-export-your-claude-data) | `~/.xresume/exports/claude/` |
+
+xresume reads `conversations.json` and numbered parts in ZIPs without extracting files.
+Keep your own copy of the export somewhere private outside `~/.xresume`. The transcript
+is a snapshot. **Older export** means the app shows a more recent update. Replace the
+export to include newer replies. Imports use the folder where
+you ran xresume and include visible user and assistant text only. Attachments and app tools
+stay in the original chat. Desktop apps cannot receive imports. The original chat stays
+accessible on a separate row when you continue in a CLI.
+
+---
+
 ## How it works
 
-- **Enter** runs the CLI's own resume in the conversation's folder.
+- **Enter** runs the CLI's own resume in the conversation's folder or reopens a desktop chat.
 - **Right** reads the conversation, writes it as a real session in the other CLI's own format and opens it there. The model gets the earlier messages, tool calls and results as its own history, and the original is left as it was.
 - **Moving it again** only adds the new turns to the copy that CLI already has, after backing it up. Linked copies show as one row.
 - **OpenCode and Hermes are the exceptions:** xresume never writes to their databases. It hands the conversation to `opencode session import`, or to Hermes's own gateway.

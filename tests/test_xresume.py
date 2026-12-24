@@ -18,6 +18,8 @@ xr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(xr)
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 A = xr.ADAPTERS
+A["chatgpt"].db = xr.Path(work) / "desktop" / "codex.db"
+A["claudeai"].roots = [xr.Path(work) / "desktop" / "Claude"]
 ok = []
 
 
@@ -160,6 +162,161 @@ check("agy round trip", xr.missing_from(ev + [{"k": "user", "text": "agy more"}]
 launched = []
 xr.launch = lambda cmd, cwd: launched.append(cmd) or 0
 xr._installed.update(claude=True, codex=True, agy=True)
+# ChatGPT Desktop stores a catalog in SQLite, independent of Codex rollouts.
+from unittest.mock import patch
+import struct
+import zipfile
+
+gpt, app = A["chatgpt"], A["claudeai"]
+gpt.db.parent.mkdir(parents=True, exist_ok=True)
+chat_id, app_id = str(xr.uuid.uuid4()), str(xr.uuid.uuid4())
+db = sqlite3.connect(str(gpt.db))
+db.execute("pragma journal_mode = wal")
+db.execute("create table local_thread_catalog(thread_id, display_title, source_updated_at, source_kind, missing_candidate)")
+db.executemany("insert into local_thread_catalog values(?,?,?,?,?)", [
+    (chat_id, "Workshop notebook", 1798000000, "chatgpt", 0),
+    (str(xr.uuid.uuid4()), "Gone", 1, "chatgpt", 1),
+    (str(xr.uuid.uuid4()), "A CLI thread", 1, "cli", 0),
+    ("../other", "Invalid", 1, "chatgpt", 0)])
+db.commit()
+chats = gpt.sessions()
+chat = chats[0]
+check("ChatGPT catalog sees committed WAL entries and excludes CLI, removed and invalid rows",
+      len(chats) == 1 and chat.id == chat_id and xr.matches(chats, "chatgpt workshop notebook") == [chat])
+check("title-only chat can reopen but has no CLI targets", xr.targets_for(chat) == [gpt]
+      and xr.load_preview(chat, {}) == [] and "exports/chatgpt" in " ".join(xr.preview_lines(chat, [], 70, 10)))
+check("apps are never CLI import destinations", not any(a.desktop for a in xr.targets_for(s)))
+with patch.object(gpt, "open_chat") as opened:
+    xr.handoff(chat, gpt, ["--yolo"])
+    opened.assert_called_once_with(chat_id)
+with patch("webbrowser.open", return_value=True) as browser, patch.object(gpt, "open_windows", return_value=False):
+    gpt.open_chat(chat_id)
+    check("fallback opens the original ChatGPT URL", browser.call_args[0] == ("https://chatgpt.com/c/" + chat_id,))
+if os.name == "nt":
+    with patch.object(xr.Path, "is_file", return_value=True), patch.object(xr.subprocess, "Popen") as proc:
+        gpt.open_chat(chat_id)
+        command = proc.call_args[0][0]
+        check("Windows ChatGPT app receives a conversation URL", command[0].endswith("chatgpt-desktop.exe")
+              and command[1:] == ["https://chatgpt.com/c/" + chat_id])
+    with patch.object(os, "startfile") as start:
+        app.open_chat(app_id)
+        check("Claude app receives its registered link", start.call_args[0] == ("claude://claude.ai/chat/" + app_id,))
+for src, target in ((chat, A["claude"]), (s, app)):
+    try:
+        xr.handoff(src, target)
+        check("unsupported handoff rejected", False)
+    except RuntimeError:
+        check("unsupported handoff rejected", True)
+
+
+def message(parent, role, text, **fields):
+    return {"parent": parent, "message": dict({"author": {"role": role}, "create_time": 1797000000,
+            "content": {"content_type": "text", "parts": [text]}}, **fields)}
+
+
+export = {"conversation_id": chat_id, "title": "Before rename", "update_time": 1797000000,
+          "current_node": "answer", "mapping": {
+              "root": {"parent": None, "message": None},
+              "meta": message("root", "system", "ignore"),
+              "q": message("meta", "user", "Question?"),
+              "branch": message("q", "assistant", "Other reply"),
+              "h": message("q", "user", "hidden", metadata={"is_visually_hidden_from_conversation": True}),
+              "tool": message("h", "assistant", "call", recipient="python"),
+              "thought": message("tool", "assistant", "reasoning", channel="analysis"),
+              "answer": message("thought", "assistant", "Visible answer")}}
+exports = xr.STATE_DIR / "exports" / "chatgpt"
+exports.mkdir(parents=True)
+with zipfile.ZipFile(exports / "download.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("part/conversations-000.json", json.dumps([{}, dict(export, is_archived=True),
+                                                        dict(export, extra="x" * 300000)]))
+    z.writestr("unrelated.json", "bad data")
+(exports / "bad.zip").write_bytes(b"not a zip")
+chats = gpt.sessions()
+chat = chats[0]
+check("export and app share one row with the latest title", len(chats) == 1 and chat.title == "Workshop notebook"
+      and not chat.catalog_only and A["claude"] in xr.targets_for(chat))
+check("older exported text is marked before importing", xr.folder(chat) == "Older export" and
+      "older exported text" in xr.render(chats, 0, 0, "", [gpt, A["claude"]], 100, 15, menu=1))
+check("preview follows only the visible branch", [e["text"] for e in xr.load_preview(chat, {})] ==
+      ["Question?", "Visible answer"])
+check("cyclic parent links are rejected", not list(xr.active_branch({"a": {"parent": "a"}}, "a", "parent")))
+chat.cwd = work
+xr.handoff(chat, A["claude"])
+new_id = launched[-1][-1]
+new_path = next(c.path for c in A["claude"].sessions() if c.id == new_id)
+check("desktop export imports as a native CLI conversation", [e["text"] for e in xr.own_events(
+      A["claude"].read(new_path))] == ["Question?", "Visible answer"])
+check("original remains accessible after an import", {r.id for r in xr.all_sessions() if r.id in (chat.id, new_id)}
+      == {chat.id, new_id})
+db.close()
+
+# Claude's IndexedDB cache: synthetic V8 values and LevelDB writes. No app profile is read.
+def vstring(text):
+    encoded = text.encode("utf-16le")
+    return b"c" + xr.pb_varint(len(encoded)) + encoded
+
+
+def cache_value():
+    data = (b'\xff\x15conversations_v3"\x05stateo"\x04datao"\x05pagesA\x01o"\x04dataa\x01I\x00o'
+            b'"\x04uuid"$' + app_id.encode() + b'"\x04name' + vstring("Notebook \u2603")
+            + b'"\x0bis_archivedF{\x03@\x01\x01{\x01$\x00\x01{\x01"\x0fdataUpdateCountI\x02'
+            b'"\x08queryKeya\x01I\x00"\x16chat_conversation_list')
+    n = len(data)
+    return b"\x01\xff\x11\x02" + xr.pb_varint(n) + b"\xf0" + bytes([n - 1]) + data
+
+
+def log_record(seq, value):
+    body = (struct.pack("<QI", seq, 1) + bytes([int(bool(value)), len(cache_key)]) + cache_key
+            + (xr.pb_varint(len(value)) + value if value else b""))
+    return struct.pack("<IHB", 0, len(body), 1) + body
+
+
+def table_file(seq, value):
+    def block(k, v):
+        return (b"\0" + xr.pb_varint(len(k)) + xr.pb_varint(len(v)) + k + v
+                + struct.pack("<II", 0, 1) + b"\0" * 5)
+    key = cache_key + struct.pack("<Q", seq * 256 + 1)
+    data = block(key, value)
+    index = block(key, b"\0" + xr.pb_varint(len(data) - 5))
+    footer = b"\0\0" + xr.pb_varint(len(data)) + xr.pb_varint(len(index) - 5)
+    return data + index + footer.ljust(40, b"\0") + b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+
+
+cache_key = b"\0\1\1\1\1\x11" + "react-query-cache".encode("utf-16be")
+profile = app.roots[0] / "IndexedDB" / "https_claude.ai_0.indexeddb.leveldb"
+profile.mkdir(parents=True)
+log = profile / "000003.log"
+log.write_bytes(log_record(1, cache_value()))
+recent = app.sessions()
+check("Claude app reads Unicode chat titles from the current list", len(recent) == 1 and recent[0].catalog_only
+      and recent[0].title == "Notebook \u2603" and recent[0].id == app_id)
+batch = log_record(2, cache_value())[7:]
+prefix = struct.pack("<IHB", 0, 32752, 1) + struct.pack("<QI", 0, 0) + b"\0" * 32740
+log.write_bytes(prefix + struct.pack("<IHB", 0, 2, 2) + batch[:2] + struct.pack("<IHB", 0, len(batch)-2, 4) + batch[2:])
+check("Claude write split over two log blocks", len(app.sessions()) == 1)
+(profile / "000004.ldb").write_bytes(table_file(2, cache_value()))
+log.write_bytes(b"")
+check("compacted Claude cache", len(app.sessions()) == 1)
+log.write_bytes(log_record(3, b"") + log_record(4, cache_value())[:-5])
+check("newer delete wins even with a partial next write", app.sessions() == [])
+check("Snappy copy can overlap", xr.unsnappy(b"\x08\x04ab\x09\x02") == b"abababab")
+try:
+    xr.unsnappy(b"\x05\x01\x09")
+    check("invalid copy offset rejected", False)
+except ValueError:
+    check("invalid copy offset rejected", True)
+claude_exports = exports.parent / "claude"
+claude_exports.mkdir()
+record = {"uuid": app_id, "name": "Claude notebook", "updated_at": "2026-11-15T12:00:00Z",
+          "chat_messages": [{"sender": "human", "text": "Hello"},
+                            {"sender": "assistant", "text": "legacy", "content": [
+                                {"type": "thinking", "thinking": "private"}, {"type": "text", "text": "Hi!"}]}]}
+(claude_exports / "conversations.json").write_text(json.dumps([record]), encoding="utf-8")
+log.write_bytes(b"\0" * 4 + b"\x0c\0\x01" + b"\xff" * 12)
+recent = app.sessions()
+check("Claude export works without a usable catalog and skips thinking", len(recent) == 1 and
+      [e["text"] for e in xr.load_preview(recent[0], {})] == ["Hello", "Hi!"])
+
 src = next(s for s in A["agy"].sessions())
 xr.handoff(src, A["codex"])
 k2 = launched[-1][-1]

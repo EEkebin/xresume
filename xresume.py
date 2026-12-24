@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""xresume - resume a coding-agent conversation, in the CLI it came from or in another one.
+"""xresume - find a conversation, reopen it or continue it in a CLI.
 
 Run `xresume` with no arguments. It opens a full-screen list of your Claude Code, Codex,
-Antigravity (agy), OpenCode, Grok and Hermes Agent conversations, newest first.
+Antigravity (agy), OpenCode, Grok, Hermes Agent, ChatGPT and Claude app conversations, newest first.
 
   Up/Down, PgUp/PgDn, Home/End   move
   /                              search (tool, title, folder, id); Esc cancels the search
-  Enter                          resume the conversation in the CLI it came from
+  Enter                          open the original conversation in its CLI, app or browser
   Right                          open the conversation in another CLI: a menu lists them, Up/Down
                                  choose, Enter opens, Esc closes the menu
   Space or p                     show or hide a preview of the selected conversation's last messages
@@ -30,7 +30,9 @@ and the list shows each conversation once, as its most recent copy. Before addin
 existing session, xresume saves a copy of it in ~/.xresume/backups (the last five per session).
 OpenCode and Hermes are the exceptions: they cannot take new turns into an existing session, so a
 conversation moved back to one becomes a new session there and the earlier one is left alone.
-Conversations with no title are not listed.
+Conversations with no title are not listed. ChatGPT and Claude app catalogs are read-only.
+For previews and CLI imports of chat text, put a data export (ZIP or conversation JSON) in
+~/.xresume/exports/chatgpt or ~/.xresume/exports/claude. Imports use the current folder.
 
 Standard library only; Python 3.8+.
 """
@@ -327,6 +329,9 @@ def note(src_label):
 # native session.  event: {"k": "user"|"assistant"|"call"|"result", text, id, name, input, ts}
 
 class Session:
+    catalog_only = False
+    older_export = False
+
     def __init__(self, tool, sid, path, cwd, title, mtime):
         self.tool, self.id, self.path, self.cwd, self.title, self.mtime = tool, sid, path, cwd, title, mtime
 
@@ -336,6 +341,7 @@ class Adapter:
     `read()` turns one into events, `write()` creates one from events, and `append()` adds
     events to one that exists."""
     can_append = True        # False when the CLI has no way to add turns to an existing session
+    desktop = False          # Desktop chats can be reopened, but cannot receive imports
     free_flags = []          # the flags Tab switches on: run without permission prompts
 
     def exists(self, path, sid):
@@ -1648,11 +1654,477 @@ class Hermes(Adapter):
         return [self.exe, "-p", self._profile(db)] + list(flags) + ["--resume", sid]
 
 
-ADAPTERS = {a.name: a for a in (Claude(), Codex(), Agy(), OpenCode(), Grok(), Hermes())}
+# ---------- desktop chats ----------
+# A desktop catalog can tell us where to open a conversation without having any messages.
+# Only user-provided data exports are transcripts. Never import search snippets or titles.
+
+def chat_time(value):
+    """Unix seconds in ChatGPT, ISO dates in Claude."""
+    try:
+        if isinstance(value, str) and not value.replace(".", "", 1).isdigit():
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+        value = float(value)
+        if value > 1e12:
+            value /= 1000
+        return value if 0 < value < 253402214400 else 0
+    except (ValueError, TypeError, OSError, OverflowError):
+        return 0
+
+
+def chat_event(role, text, timestamp):
+    ts = chat_time(timestamp)
+    return {"k": role, "text": text, "ts": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else ""}
+
+
+def active_branch(nodes, leaf, parent):
+    """Follow the selected reply through edits and regenerations. Don't join unrelated branches."""
+    seen, chain = set(), []
+    while leaf in nodes:
+        if leaf in seen:
+            return []
+        seen.add(leaf)
+        node = nodes[leaf]
+        chain.append(node)
+        leaf = node.get(parent)
+    return reversed(chain)
+
+
+def chat_exports(directory):
+    """Only look in the provider's opt-in folder. Read ZIP members in place, never extract them."""
+    import io
+    import zipfile
+    import zlib
+    errors = (ValueError, OSError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error)
+
+    def records(stream):
+        # Decode one conversation at a time so a big export needn't fit in memory as a
+        # tree of messages, files, metadata and branches. Bound the size of a single item.
+        decoder = json.JSONDecoder()
+        whitespace = re.compile(r"\s*")
+        reader = io.TextIOWrapper(stream, encoding="utf-8-sig")
+        chunk = 256 * 1024
+        buf = reader.read(chunk).lstrip()
+        array = buf.startswith("[")
+        pos = 1 if array else 0
+        while True:
+            pos = whitespace.match(buf, pos).end()
+            if pos == len(buf):
+                buf, pos = reader.read(chunk), 0
+                if not buf:
+                    return
+                continue
+            if array and buf[pos] == "]":
+                return
+            if array and buf[pos] == ",":
+                pos += 1
+                continue
+            try:
+                record, pos = decoder.raw_decode(buf, pos)
+            except ValueError:
+                if len(buf) - pos >= 64 * 1024 * 1024:
+                    return
+                more = reader.read(max(chunk, len(buf) - pos))
+                if not more:
+                    return
+                buf, pos = buf[pos:] + more, 0
+                continue
+            if isinstance(record, dict):
+                yield record
+            if not array:
+                return
+
+    if not directory.is_dir():
+        return
+    for path in sorted(directory.rglob("*")):
+        try:
+            if path.suffix.lower() == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    for info in archive.infolist():
+                        if re.fullmatch(r"conversations(?:[-_]\d+)?\.json", Path(info.filename).name, re.I):
+                            try:
+                                with archive.open(info) as f:
+                                    for record in records(f):
+                                        yield path, record
+                            except errors:
+                                continue
+            elif path.suffix.lower() == ".json" and (path.name.lower().startswith("conversations") or path.parent == directory):
+                with path.open("rb") as f:
+                    for record in records(f):
+                        yield path, record
+        except errors:
+            continue
+
+
+class DesktopChat(Adapter):
+    desktop = True
+    can_append = False
+
+    def sessions(self):
+        rows, self.transcripts = {}, {}
+        for path, record in chat_exports(STATE_DIR / "exports" / self.export_folder):
+            try:
+                sid, title, updated, events = self.export(record)
+                if (not events or record.get("is_archived") or record.get("is_temporary")
+                        or not isinstance(sid, str) or not re.fullmatch(UUID_RE, sid)):
+                    continue
+                title = one_line(title or next((e["text"] for e in events if e["k"] == "user"), ""), 200)
+                stamp = chat_time(updated) or chat_time(events[-1]["ts"])
+                if sid not in rows or stamp >= rows[sid].mtime:
+                    rows[sid] = Session(self.name, sid, path, os.getcwd(), title, stamp)
+                    self.transcripts[sid] = events
+            except (AttributeError, ValueError, TypeError, KeyError):
+                continue
+
+        for path, sid, title, updated in self.catalog():
+            if not isinstance(sid, str) or not re.fullmatch(UUID_RE, sid) or not isinstance(title, str):
+                continue
+            stamp = chat_time(updated)
+            if sid in rows:
+                # A newer title doesn't make an older export any more up to date.
+                if stamp >= rows[sid].mtime and title.strip():
+                    if not rows[sid].catalog_only and stamp > rows[sid].mtime + 1:
+                        rows[sid].older_export = True
+                    rows[sid].title = one_line(title, 200)
+                    rows[sid].mtime = stamp
+            elif title.strip():
+                row = Session(self.name, sid, path, os.getcwd(), one_line(title, 200), stamp)
+                row.catalog_only = True
+                rows[sid] = row
+        return list(rows.values())
+
+    def read(self, path, tail=0, sid=None):
+        return self.transcripts.get(sid, [])
+
+    def open_chat(self, sid):
+        import webbrowser
+        if not re.fullmatch(UUID_RE, sid):
+            raise RuntimeError("Invalid conversation ID.")
+        url = self.url + sid
+        if os.name == "nt":
+            try:
+                if self.open_windows(sid, url):
+                    return
+            except OSError:
+                pass
+        if not webbrowser.open(url):
+            raise RuntimeError("Could not open " + url)
+
+
+class ChatGPT(DesktopChat):
+    name = export_folder = "chatgpt"
+    label = "ChatGPT"
+    url = "https://chatgpt.com/c/"
+
+    def __init__(self):
+        self.db = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sqlite" / "codex.db"
+
+    def catalog(self):
+        import sqlite3
+        if not self.db.is_file():
+            return
+        try:
+            con = sqlite3.connect(self.db.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+            try:
+                cols = {r[1] for r in con.execute("pragma table_info(local_thread_catalog)")}
+                sql = ("select thread_id, display_title, source_updated_at from local_thread_catalog "
+                       "where source_kind = 'chatgpt'")
+                for key in ("missing_candidate", "archived", "is_archived"):
+                    if key in cols:
+                        sql += " and coalesce(%s, 0) = 0" % key
+                for sid, title, stamp in con.execute(sql):
+                    yield self.db, sid, title, stamp
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return
+
+    def open_windows(self, sid, url):
+        # The Store app registers this execution alias and accepts chatgpt.com/c/ links.
+        alias = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData/Local") / "Microsoft/WindowsApps/chatgpt-desktop.exe"
+        if alias.is_file():
+            subprocess.Popen([str(alias), url], env=child_env())
+            return True
+        return False
+
+    def export(self, record):
+        events = []
+        nodes = record["mapping"]
+        for node in active_branch(nodes, record["current_node"], "parent"):
+            msg = node.get("message") or {}
+            role = get(msg.get("author"), "role")
+            if (role not in ("user", "assistant") or get(msg.get("metadata"), "is_visually_hidden_from_conversation")
+                    or msg.get("recipient") not in ("all", None) or msg.get("channel") == "analysis"):
+                continue
+            body = msg.get("content") or {}
+            if body.get("content_type") not in ("text", "multimodal_text"):
+                continue
+            text = "\n".join(p for p in body.get("parts", []) if isinstance(p, str))
+            if text.strip():
+                events.append(chat_event(role, text, msg.get("create_time")))
+        return record.get("conversation_id") or record.get("id"), record.get("title"), record.get("update_time"), events
+
+
+class ClaudeApp(DesktopChat):
+    name = "claudeai"
+    export_folder = "claude"
+    label = "Claude app"
+    url = "https://claude.ai/chat/"
+
+    def __init__(self):
+        if os.name == "nt":
+            local = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData/Local")
+            roaming = Path(os.environ.get("APPDATA") or HOME / "AppData/Roaming")
+            self.roots = [local / "Claude-Data/anthropicpbc.claude_fnn82j28hfe8t",
+                          local / "Packages/AnthropicPBC.Claude_fnn82j28hfe8t/LocalCache/Roaming/Claude",
+                          roaming / "Claude"]
+        elif sys.platform == "darwin":
+            self.roots = [HOME / "Library/Application Support/Claude"]
+        else:
+            self.roots = [Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "Claude"]
+
+    def catalog(self):
+        for root in self.roots:
+            db = root / "IndexedDB/https_claude.ai_0.indexeddb.leveldb"
+            if db.is_dir():
+                try:
+                    for item in claude_chat_list(db):
+                        if not item.get("is_archived") and not item.get("is_temporary"):
+                            yield db, item.get("uuid"), item.get("name"), item.get("updated_at")
+                except (OSError, ValueError, IndexError, TypeError, struct.error):
+                    pass
+                break                       # don't mix a migrated profile with its old cache
+
+    def open_windows(self, sid, url):
+        # Claude Desktop's chat link handler excludes version 8 UUIDs.
+        if sid[14] != "8":
+            os.startfile("claude://claude.ai/chat/" + sid)
+            return True
+        return False
+
+    def export(self, record):
+        messages = record["chat_messages"]
+        leaf = record.get("current_leaf_message_uuid")
+        if leaf and any("parent_message_uuid" in m for m in messages):
+            messages = active_branch({m["uuid"]: m for m in messages}, leaf, "parent_message_uuid")
+        events = []
+        for msg in messages:
+            role = {"human": "user", "assistant": "assistant"}.get(msg.get("sender"))
+            if not role:
+                continue
+            blocks = msg.get("content")
+            if isinstance(blocks, list) and blocks:
+                text = "\n".join(b["text"] for b in blocks if get(b, "type") == "text" and isinstance(b.get("text"), str))
+            else:
+                text = msg.get("text") or ""
+            if text.strip():
+                events.append(chat_event(role, text, msg.get("created_at")))
+        return record.get("uuid"), record.get("name"), record.get("updated_at"), events
+
+
+# Claude Desktop persists the recent chat list as one IndexedDB value. Read just that
+# key, including pending writes and deletions, without opening or locking the live LevelDB.
+def uint(buf, pos):
+    n = 0
+    for shift in range(0, 35, 7):
+        byte = buf[pos]
+        pos += 1
+        n |= (byte & 127) << shift
+        if byte < 128:
+            return n, pos
+    raise ValueError("invalid length")
+
+
+def unsnappy(buf):
+    """A raw Snappy block (both LevelDB and Chromium's IndexedDB wrapper use these)."""
+    size, i = uint(buf, 0)
+    if size > 16 * 1024 * 1024:
+        raise ValueError("cache block too large")
+    out = bytearray()
+    while len(out) < size:
+        op, length = buf[i] & 3, buf[i] >> 2
+        i += 1
+        if op == 0:
+            if length >= 60:
+                width = length - 59
+                length = int.from_bytes(buf[i:i + width], "little")
+                i += width
+            out.extend(buf[i:i + length + 1])
+            i += length + 1
+        else:
+            if op == 1:
+                offset = (length >> 3) * 256 + buf[i]
+                length = (length & 7) + 3
+                i += 1
+            else:
+                width = 2 if op == 2 else 4
+                offset = int.from_bytes(buf[i:i + width], "little")
+                i += width
+            if not 0 < offset <= len(out):
+                raise ValueError("bad copy offset")
+            start = len(out) - offset
+            piece = out[start:start + length + 1]
+            out.extend((piece * (length // offset + 1))[:length + 1])
+    if len(out) != size or i != len(buf):
+        raise ValueError("invalid Snappy block")
+    return bytes(out)
+
+
+def level_writes(buf):
+    """LevelDB log records can cross 32 KiB block boundaries. Only use complete batches."""
+    pieces = None
+    for start in range(0, len(buf), 32768):
+        end = min(start + 32768, len(buf))
+        i = start
+        while i + 7 <= end:
+            length, kind = struct.unpack_from("<HB", buf, i + 4)
+            i += 7
+            if not kind or i + length > end:
+                break
+            if kind in (1, 2):
+                pieces = []
+            if pieces is None or kind > 4:
+                raise ValueError("unexpected log fragment")
+            pieces.append(buf[i:i + length])
+            i += length
+            if kind in (1, 4):
+                data = b"".join(pieces)
+                pieces = None
+                seq, count = struct.unpack_from("<QI", data)
+                j = 12
+                for n in range(count):
+                    put = data[j]
+                    length, j = uint(data, j + 1)
+                    key = data[j:j + length]
+                    j += length
+                    value = b""
+                    if put:
+                        length, j = uint(data, j)
+                        value = data[j:j + length]
+                        j += length
+                    if j > len(data):
+                        raise ValueError("truncated write")
+                    yield seq + n, key, value
+
+
+def level_table(buf):
+    """Read prefix-compressed keys after the log has been compacted into a sorted table."""
+    def block(handle):
+        off, i = uint(handle, 0)
+        size, _ = uint(handle, i)
+        data = buf[off:off + size]
+        if buf[off + size] == 1:
+            data = unsnappy(data)
+        elif buf[off + size] != 0:
+            raise ValueError("unknown compression")
+        limit = len(data) - 4 * (1 + struct.unpack_from("<I", data, len(data) - 4)[0])
+        pos, key = 0, b""
+        while pos < limit:
+            shared, pos = uint(data, pos)
+            n, pos = uint(data, pos)
+            size, pos = uint(data, pos)
+            if shared > len(key) or pos + n + size > limit:
+                raise ValueError("invalid table entry")
+            key = key[:shared] + data[pos:pos + n]
+            pos += n
+            yield key, data[pos:pos + size]
+            pos += size
+
+    if not buf.endswith(b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"):
+        raise ValueError("invalid table")
+    _, i = uint(buf, len(buf) - 48)       # skip the metaindex handle
+    _, i = uint(buf, i)
+    for _, handle in block(buf[i:i + 20]):
+        for key, value in block(handle):
+            yield int.from_bytes(key[-7:], "little"), key[:-8], value if key[-8] else b""
+
+
+def claude_cache(db):
+    # An object-store key has a database/store prefix and a UTF-16BE user key.
+    suffix = b"\x01\x01\x11" + "react-query-cache".encode("utf-16be")
+    latest, record = -1, b""
+    for path in db.iterdir():
+        if path.suffix not in (".log", ".ldb") or not path.stem.isdigit():
+            continue
+        if path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("cache file too large")
+        entries = level_writes if path.suffix == ".log" else level_table
+        for seq, key, value in entries(path.read_bytes()):
+            if seq > latest and len(key) == 3 + len(suffix) and key[0] == 0 and key.endswith(suffix):
+                latest, record = seq, value                 # empty means deleted
+    if not record:
+        return b""
+    _, i = uint(record, 0)                                  # IndexedDB record version
+    value = record[i:]
+    return unsnappy(value[3:]) if value.startswith(b"\xff\x11\x02") else value
+
+
+def claude_chat_list(db):
+    """Decode just the data of chat_conversation_list queries in the V8 cache."""
+    buf = claude_cache(db)
+    if not buf.startswith(b"\xff") or b"conversations_v" not in buf[:150]:
+        return
+    # The server's JSON is stored as V8 objects, dense arrays or arrays with numeric keys.
+    def read(pos, depth=0):
+        if depth > 32:
+            raise ValueError("nested too deeply")
+        while buf[pos] == 0:
+            pos += 1
+        tag, pos = buf[pos:pos + 1], pos + 1
+        if tag in b'"Sc':
+            n, pos = uint(buf, pos)
+            enc = {b'"': "latin1", b"S": "utf-8", b"c": "utf-16le"}[tag]
+            return buf[pos:pos + n].decode(enc), pos + n
+        if tag in b"TF0_":
+            return {b"T": True, b"F": False}.get(tag), pos
+        if tag in b"IU^":
+            n, pos = uint(buf, pos)
+            if tag == b"I":
+                n = (n >> 1) ^ -(n & 1)
+            return (None if tag == b"^" else n), pos
+        if tag == b"N":
+            return struct.unpack_from("<d", buf, pos)[0], pos + 8
+        if tag not in b"oaA":
+            raise ValueError("unexpected cache value")
+        obj, items = {}, []
+        if tag != b"o":
+            count, pos = uint(buf, pos)
+            if tag == b"A":
+                for _ in range(count):
+                    item, pos = read(pos, depth + 1)
+                    items.append(item)
+        end = {b"o": ord("{"), b"a": ord("@"), b"A": ord("$")}[tag]
+        while buf[pos] != end:
+            key, pos = read(pos, depth + 1)
+            value, pos = read(pos, depth + 1)
+            obj[key] = value
+        _, pos = uint(buf, pos + 1)
+        if tag == b"o":
+            return obj, pos
+        _, pos = uint(buf, pos)
+        return items if tag == b"A" else list(obj.values()), pos
+
+    for m in re.finditer(rb'"\x08queryKey[aA].{1,8}"\x16chat_conversation_list', buf, re.S):
+        field = b'"\x05stateo"\x04data'
+        start = buf.rfind(field, 0, m.start())
+        if start < 0:
+            continue
+        data, end = read(start + len(field))
+        if not isinstance(data, dict) or not buf.startswith(b'"\x0fdataUpdateCount', end):
+            continue
+        for page in data.get("pages", [data]):
+            for item in get(page, "data") or []:
+                if isinstance(item, dict):
+                    yield item
+
+
+ADAPTERS = {a.name: a for a in (Claude(), Codex(), Agy(), OpenCode(), Grok(), Hermes(), ChatGPT(), ClaudeApp())}
 _installed = {}
 
 
 def installed(adapter):
+    if adapter.desktop:
+        return False
     if adapter.name not in _installed:
         _installed[adapter.name] = bool(shutil.which(adapter.exe))
     return _installed[adapter.name]
@@ -1709,8 +2181,7 @@ def missing_from(ev, their_ev):
 
 
 def all_sessions():
-    """One row per conversation, newest first. When a conversation has copies in several tools,
-    only the most recently used copy is listed."""
+    """Show the newest linked CLI copy. Keep the read-only original accessible separately."""
     links = load_links()
     best = {}
     for a in ADAPTERS.values():
@@ -1724,7 +2195,7 @@ def all_sessions():
             link = links.get(link_key(s.tool, s.id))
             if link and link.get("old"):
                 continue                                 # replaced by a newer copy in the same CLI
-            key = link["thread"] if link else link_key(s.tool, s.id)
+            key = link["thread"] if link and not a.desktop else link_key(s.tool, s.id)
             if key not in best or s.mtime > best[key].mtime:
                 best[key] = s
     return sorted(best.values(), key=lambda s: s.mtime, reverse=True)
@@ -1734,6 +2205,8 @@ def all_sessions():
 
 # Each tool's brand colour: (24-bit RGB, 256-colour fallback).
 BRAND = {
+    "chatgpt": ((86, 199, 171), 79),
+    "claudeai": ((244, 161, 114), 216),
     "claude": ((217, 119, 87), 173),   # Claude orange
     "codex": ((16, 163, 127), 36),     # OpenAI green
     "agy": ((66, 133, 244), 33),       # Google blue
@@ -1788,6 +2261,10 @@ def ago(mtime):
 
 
 def folder(s):
+    if ADAPTERS[s.tool].desktop:
+        if s.older_export:
+            return "Older export"
+        return "Catalog only" if s.catalog_only else "Exported text"
     return os.path.basename(s.cwd.rstrip("\\/")) or s.cwd
 
 
@@ -1909,6 +2386,8 @@ def panel_width(width):
 def load_preview(s, cache):
     """The end of a conversation, for the preview panel. Reads only the end of the session so
     moving through the list stays quick; reads further back if that held too few messages."""
+    if s.catalog_only:
+        return []
     key = (s.tool, s.id)
     if key not in cache:
         ev = []
@@ -1927,6 +2406,12 @@ def preview_lines(s, events, cols, height):
     """The preview panel's lines: the title, then as many of the last messages as fit, oldest
     first. Long messages are cut short, and tool calls are only counted."""
     head = [paint(s.tool, fit(s.title, cols), True), ""]
+    if s.catalog_only:
+        help_text = ("Enter opens the original chat. For previews and CLI imports, put a data export in "
+                     "~/.xresume/exports/%s/ and restart xresume." % ADAPTERS[s.tool].export_folder)
+        return head + wrap(help_text, cols, max(1, height - len(head)))
+    if s.older_export:
+        head += wrap("The app was updated after this export.", cols, 2) + [""]
     room = height - len(head)
     per = max(4, room // 2)                              # lines one message may take
     messages, calls = [], 0                              # (event, tool calls made just before it)
@@ -2108,6 +2593,8 @@ def read_key(getc, more):
 
 def targets_for(s):
     """Where a session can be opened: the tool it came from first, then the other installed tools."""
+    if s.catalog_only:
+        return [ADAPTERS[s.tool]]
     return [ADAPTERS[s.tool]] + [a for a in ADAPTERS.values() if a.name != s.tool and installed(a)]
 
 
@@ -2119,7 +2606,14 @@ def fold(text):
 
 def matches(sessions, query):
     words = fold(query).split()
-    return [s for s in sessions if all(w in fold("%s %s %s %s" % (s.tool, s.title, s.cwd, s.id)) for w in words)]
+    if not words:
+        return sessions[:]
+    def match(s):
+        adapter = ADAPTERS[s.tool]
+        where = adapter.label if adapter.desktop else s.cwd
+        text = fold("%s %s %s %s" % (s.tool, s.title, where, s.id))
+        return all(w in text for w in words)
+    return [s for s in sessions if match(s)]
 
 
 HEADER = 3   # screen lines above the first row
@@ -2145,7 +2639,7 @@ def render(rows, sel, top, query, opts, width, height, hover=None, msg="", mouse
     body = max(1, height - 5)
     pw = panel_width(width) if preview is not None else 0
     left = width - pw - 3 if pw else width               # columns the list itself gets
-    out = [sgr("1", " xresume") + sgr("2", "  " + one_line("resume a conversation, in its own CLI or another", max(1, width - 12))),
+    out = [sgr("1", " xresume") + sgr("2", "  " + one_line("reopen a chat or continue it in a CLI", max(1, width - 12))),
            (" " + sgr("2", "Search: ") + fit(query, max(1, width - 11)) + sgr("2", "_")) if searching
            else sgr("2", " Press / to search"), ""]
     room = max(4, left - 44) if pw else max(10, width - 47)   # columns for the title
@@ -2175,8 +2669,12 @@ def render(rows, sel, top, query, opts, width, height, hover=None, msg="", mouse
     elif chosen:
         s = rows[sel]
         name = chosen.label.replace("the ", "")
-        if chosen.name == s.tool:
+        if chosen.desktop:
+            plain, action = " Enter opens " + name, " Enter opens " + paint(chosen.name, name, True)
+        elif chosen.name == s.tool:
             plain, action = " Enter resumes it in " + name, " Enter resumes it in " + paint(chosen.name, name, True)
+        elif s.older_export:
+            plain = action = " Enter imports older exported text into " + name
         else:
             plain = " Enter converts %s → %s" % (s.tool, name)
             action = " Enter converts %s → %s" % (paint(s.tool, s.tool, True), paint(chosen.name, name, True))
@@ -2189,7 +2687,8 @@ def render(rows, sel, top, query, opts, width, height, hover=None, msg="", mouse
         hints = ["%d/%d" % (sel + 1 if rows else 0, len(rows)), "↑↓ move", "Esc cancel search" if searching else "/ search"]
         if len(opts) > 1:
             hints.append("→ open in another CLI")
-        hints.append("Tab normal mode" if free else "Tab skip permissions")
+        if not rows or not rows[sel].catalog_only:
+            hints.append("Tab normal mode" if free else "Tab skip permissions")
         hints.append(("Ctrl+P" if searching else "Space") + (" hide preview" if pw else " preview"))
         if mouse:
             hints.append("double-click open")
@@ -2372,10 +2871,13 @@ def picker(sessions, ui=None):
             elif key == "right":
                 if len(opts) > 1:
                     menu = 0                                # opens with the conversation's own CLI highlighted
+                elif rows and rows[sel].catalog_only:
+                    msg = "CLI import needs a data export in ~/.xresume/exports/%s/" % opts[0].export_folder
                 elif rows:
                     msg = "No other supported CLI is installed."
             elif key == "tab":
-                free = not free
+                if not rows or not rows[sel].catalog_only:
+                    free = not free
             elif key == "preview" or (key in (" ", "p") and not searching):
                 preview = not preview
                 if preview and not panel_width(size.columns):
@@ -2445,6 +2947,12 @@ def launch(cmd, cwd):
 
 def handoff(src, target, flags=()):
     source = ADAPTERS[src.tool]
+    if target.desktop:
+        if src.tool != target.name:
+            raise RuntimeError("Desktop apps cannot receive imports.")
+        return source.open_chat(src.id)
+    if src.catalog_only:
+        raise RuntimeError("Only the title is available. Add a data export for CLI import.")
     cwd = src.cwd
     if not os.path.isdir(cwd):
         print("Original folder %s no longer exists; using the current folder." % cwd)
@@ -2518,7 +3026,7 @@ def main():
         init_terminal()
         sessions = all_sessions()
         if not sessions:
-            sys.exit("xresume: no Claude Code, Codex, agy, OpenCode, Grok or Hermes conversations found.")
+            sys.exit("xresume: no supported conversations found.")
         got = picker(sessions, ui)
         if not got:
             return 0
