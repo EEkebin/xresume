@@ -84,7 +84,7 @@
   </div>
 
   <div class="screen" aria-label="What the xresume list looks like">
-<pre><b> xresume</b><span class="dim">  resume a conversation, in its own CLI or another</span>
+<pre><b> xresume</b><span class="dim">  reopen a chat or continue it in a CLI</span>
  <span class="dim">Press / to search</span>
 
 <b class="t-claude"> ❯ claude</b> <span class="dim">just now  webshop   </span> <b>Fix checkout rounding</b>  <span class="dim">│</span> <b class="t-claude">Fix checkout rounding</b>
@@ -102,10 +102,11 @@
   <h2>What it does</h2>
   <ul class="points">
     <li><strong>One list for every conversation</strong><span>Every CLI in one place, newest first. Press / to search by title, folder or id. Enter resumes where the conversation lives.</span></li>
+    <li><strong>ChatGPT and the Claude app</strong><span>Search local chat titles and press Enter to reopen the original. A <a href="https://github.com/EEkebin/xresume#chatgpt-and-the-claude-app">data export</a> lets you preview the chat text and continue it in a CLI.</span></li>
     <li><strong>Move a conversation between CLIs</strong><span>Press Right, pick the CLI from the menu, press Enter. xresume writes a real session in the other CLI's own format, with messages, tool calls and tool results, and opens it with that CLI's own resume.</span></li>
     <li><strong>Back to the list when you quit</strong><span>Leave a CLI and xresume reopens, so hopping from one CLI to another is quit, Right, pick, Enter.</span></li>
     <li><strong>Preview before you open</strong><span>Press Space for a side panel with the last few messages of the selected conversation, so you know it is the right one.</span></li>
-    <li><strong>One session per CLI, kept in step</strong><span>Move a conversation back later and only the new turns are added to the copy already there. Each conversation shows as one row.</span></li>
+    <li><strong>One session per CLI, kept in step</strong><span>Move a conversation back later and only the new turns are added to the copy already there. Linked CLI copies share a row.</span></li>
     <li><strong>Backups before any change</strong><span>Before adding to an existing session, a copy is saved in <code>~/.xresume/backups</code>.</span></li>
   </ul>
 
@@ -114,7 +115,7 @@
   <table>
     <tr><td><kbd>↑</kbd> <kbd>↓</kbd></td><td>Move. PgUp, PgDn, Home and End work too.</td></tr>
     <tr><td><kbd>/</kbd></td><td>Search by title, folder, tool or id. Esc cancels the search.</td></tr>
-    <tr><td><kbd>Enter</kbd></td><td>Resume in the CLI the conversation came from.</td></tr>
+    <tr><td><kbd>Enter</kbd></td><td>Reopen the conversation in its CLI, app or browser.</td></tr>
     <tr><td><kbd>→</kbd></td><td>Open in another CLI. A menu lists them with the current one first; Up and Down choose, Enter opens, Esc closes it.</td></tr>
     <tr><td><kbd>Space</kbd></td><td>Show or hide the preview panel. <kbd>p</kbd> works too; while searching, use Ctrl+P.</td></tr>
     <tr><td><kbd>Tab</kbd></td><td>Launch with the CLI's skip-permissions flags. The footer shows exactly which.</td></tr>
@@ -125,7 +126,7 @@
 
   <h2>How it works</h2>
   <ul class="points">
-    <li><strong>Enter</strong><span>Runs the CLI's own resume in the conversation's folder.</span></li>
+    <li><strong>Enter</strong><span>Runs the CLI's own resume in the conversation's folder or opens the original desktop chat.</span></li>
     <li><strong>Right</strong><span>Reads the conversation, writes it as a real session in the other CLI's own format and opens it there. The model gets the earlier messages, tool calls and results as its own history, and the original is left as it was.</span></li>
     <li><strong>Moving it again</strong><span>Only the new turns are added to the copy that CLI already has, after a backup. Linked copies show as one row.</span></li>
     <li><strong>OpenCode</strong><span>xresume hands the conversation to <code>opencode session import</code> instead of writing to OpenCode's database.</span></li>
